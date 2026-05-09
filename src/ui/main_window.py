@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+
+from PySide6.QtCore import QObject, QThread, Qt, Signal
+from PySide6.QtGui import QAction, QFont
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QPushButton,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..config import AppConfig, save_config
+from ..translator import Translation
+from .settings_dialog import SettingsDialog
+
+logger = logging.getLogger(__name__)
+
+
+class TranslationWorker(QObject):
+    """別スレッドでキャプチャ→OCR→翻訳ループを回す。"""
+
+    translated = Signal(object)  # Translation
+    error = Signal(str)
+    status = Signal(str)
+    finished = Signal()
+
+    def __init__(self, cfg: AppConfig) -> None:
+        super().__init__()
+        self._cfg = cfg
+        self._running = False
+
+    def stop(self) -> None:
+        self._running = False
+
+    def run(self) -> None:
+        self._running = True
+        try:
+            from ..capture import ScreenCapture
+            from ..ocr import MultiLangOCR
+            from ..translator import DeepLTranslator
+
+            self.status.emit("OCR モデル読み込み中...")
+            ocr = MultiLangOCR(
+                language_mode=self._cfg.ocr.language_mode,
+                use_gpu=self._cfg.ocr.use_gpu,
+                confidence_threshold=self._cfg.ocr.confidence_threshold,
+            )
+
+            self.status.emit("翻訳エンジン初期化中...")
+            translator = DeepLTranslator(
+                api_key=self._cfg.deepl_api_key,
+                target_lang=self._cfg.target_lang,
+            )
+
+            self.status.emit("画面キャプチャ初期化中...")
+            cam = ScreenCapture(output_idx=0)
+
+            self.status.emit("動作中")
+            seen: set[str] = set()
+            import time
+
+            while self._running:
+                bbox = self._cfg.chat_region.as_bbox()
+                frame = cam.grab(bbox)
+                if frame is not None:
+                    results = ocr.recognize(frame)
+                    for r in results:
+                        if r.text in seen:
+                            continue
+                        seen.add(r.text)
+                        # メモリ無制限増加防止
+                        if len(seen) > 500:
+                            seen = set(list(seen)[-250:])
+                        try:
+                            t = translator.translate(r.text, source_lang=r.detected_lang)
+                            self.translated.emit(t)
+                        except Exception as e:
+                            logger.exception("translate failed")
+                            self.error.emit(f"翻訳失敗: {e}")
+                time.sleep(self._cfg.capture_interval_sec)
+
+            cam.release()
+        except Exception as e:
+            logger.exception("worker failed")
+            self.error.emit(str(e))
+        finally:
+            self.finished.emit()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, cfg: AppConfig) -> None:
+        super().__init__()
+        self._cfg = cfg
+        self._worker: TranslationWorker | None = None
+        self._thread: QThread | None = None
+
+        self.setWindowTitle("Overwatch Chat Translator")
+        self.resize(560, 720)
+        if cfg.display.always_on_top:
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+
+        self._list = QListWidget()
+        self._list.setWordWrap(True)
+        self._list.setFont(QFont("Yu Gothic UI", 11))
+
+        self._start_btn = QPushButton("Start")
+        self._start_btn.clicked.connect(self._on_start)
+        self._stop_btn = QPushButton("Stop")
+        self._stop_btn.clicked.connect(self._on_stop)
+        self._stop_btn.setEnabled(False)
+        self._settings_btn = QPushButton("設定")
+        self._settings_btn.clicked.connect(self._on_settings)
+        self._clear_btn = QPushButton("履歴クリア")
+        self._clear_btn.clicked.connect(self._list.clear)
+
+        button_row = QHBoxLayout()
+        button_row.addWidget(self._start_btn)
+        button_row.addWidget(self._stop_btn)
+        button_row.addWidget(self._settings_btn)
+        button_row.addWidget(self._clear_btn)
+
+        layout = QVBoxLayout()
+        layout.addLayout(button_row)
+        layout.addWidget(self._list)
+        central = QWidget()
+        central.setLayout(layout)
+        self.setCentralWidget(central)
+
+        self._status_label = QLabel("待機中")
+        status = QStatusBar()
+        status.addWidget(self._status_label)
+        self.setStatusBar(status)
+
+        self._move_to_configured_monitor()
+
+    def _move_to_configured_monitor(self) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        screens = QGuiApplication.screens()
+        idx = self._cfg.display_monitor
+        if 0 <= idx < len(screens):
+            geo = screens[idx].geometry()
+            self.move(geo.left() + 40, geo.top() + 40)
+
+    def _append_translation(self, t: Translation) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        text = f"[{ts}] [{t.source_lang or '?'}→{t.target_lang}]\n  原文: {t.original}\n  訳文: {t.translated}"
+        item = QListWidgetItem(text)
+        self._list.addItem(item)
+        self._list.scrollToBottom()
+
+        max_items = self._cfg.display.max_history
+        while self._list.count() > max_items:
+            self._list.takeItem(0)
+
+    def _on_start(self) -> None:
+        if not self._cfg.deepl_api_key:
+            self._status_label.setText("先に設定から DeepL API キーを入力してください")
+            return
+
+        self._worker = TranslationWorker(self._cfg)
+        self._thread = QThread()
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.translated.connect(self._append_translation)
+        self._worker.status.connect(self._status_label.setText)
+        self._worker.error.connect(lambda m: self._status_label.setText(f"エラー: {m}"))
+        self._worker.finished.connect(self._thread.quit)
+        self._worker.finished.connect(self._on_worker_finished)
+        self._thread.start()
+
+        self._start_btn.setEnabled(False)
+        self._stop_btn.setEnabled(True)
+        self._settings_btn.setEnabled(False)
+
+    def _on_stop(self) -> None:
+        if self._worker is not None:
+            self._worker.stop()
+        self._stop_btn.setEnabled(False)
+        self._status_label.setText("停止中...")
+
+    def _on_worker_finished(self) -> None:
+        self._start_btn.setEnabled(True)
+        self._stop_btn.setEnabled(False)
+        self._settings_btn.setEnabled(True)
+        self._status_label.setText("停止")
+
+    def _on_settings(self) -> None:
+        dlg = SettingsDialog(self._cfg, parent=self)
+        if dlg.exec() == dlg.DialogCode.Accepted:
+            self._cfg = dlg.commit()
+            save_config(self._cfg)
+            self._move_to_configured_monitor()
+            self._status_label.setText("設定を保存しました")
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        if self._worker is not None:
+            self._worker.stop()
+        if self._thread is not None:
+            self._thread.quit()
+            self._thread.wait(2000)
+        super().closeEvent(event)

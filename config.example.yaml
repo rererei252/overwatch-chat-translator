@@ -1,0 +1,43 @@
+# Overwatch Chat Translator - 設定ファイルテンプレート
+# このファイルを config.yaml にコピーして使用してください
+
+# DeepL API キー (https://www.deepl.com/ja/pro-api で取得)
+deepl_api_key: ""
+
+# 翻訳先言語 (DeepL の言語コード)
+target_lang: "JA"
+
+# キャプチャ間隔 (秒)
+capture_interval_sec: 7
+
+# チャット領域の座標 (ピクセル単位、デスクトップ全体での絶対座標)
+# 初回起動時に GUI で選択して保存することも可能
+chat_region:
+  left: 0
+  top: 0
+  width: 800
+  height: 300
+
+# 翻訳結果を表示するモニター番号 (0 始まり)
+display_monitor: 1
+
+# OCR 設定
+ocr:
+  # 使用するモデル ("japan" / "korean" / "ch" / "en") を auto で全部回すか単一指定するか
+  language_mode: "auto"
+  # GPU を使うか (paddlepaddle-gpu インストール済みの場合のみ True)
+  use_gpu: true
+  # OCR の信頼度閾値 (これ未満は無視)
+  confidence_threshold: 0.7
+
+# 表示設定
+display:
+  # ウィンドウを常に最前面に表示
+  always_on_top: true
+  # 表示する翻訳履歴の最大件数
+  max_history: 50
+  # 古い翻訳が自動的に薄くなるまでの秒数
+  fade_after_sec: 60
+
+# ログ設定
+log_level: "INFO"
