@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import shutil
+import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,7 @@ import yaml
 
 
 CONFIG_FILENAME = "config.yaml"
-EXAMPLE_FILENAME = "config.example.yaml"
+APP_DIR_NAME = "OverwatchChatTranslator"
 
 
 @dataclass
@@ -49,22 +50,48 @@ class AppConfig:
     log_level: str = "INFO"
 
 
-def project_root() -> Path:
+def _is_frozen() -> bool:
+    """PyInstaller などで .exe にバンドルされた状態かを判定。"""
+    return bool(getattr(sys, "frozen", False))
+
+
+def user_data_dir() -> Path:
+    """ユーザー設定の保存場所を返す。
+
+    - フリーズ時 (.exe実行): %APPDATA%\\OverwatchChatTranslator (書き込み可)
+    - 開発時 (python -m src.main): プロジェクトルート (リポジトリ直下)
+    """
+    if _is_frozen():
+        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+        d = base / APP_DIR_NAME
+        d.mkdir(parents=True, exist_ok=True)
+        return d
     return Path(__file__).resolve().parent.parent
 
 
 def config_path() -> Path:
-    return project_root() / CONFIG_FILENAME
+    return user_data_dir() / CONFIG_FILENAME
 
 
-def example_path() -> Path:
-    return project_root() / EXAMPLE_FILENAME
+def _default_payload() -> dict[str, Any]:
+    """デフォルト設定の辞書 (config.example.yaml の内容と一致)。"""
+    return {
+        "deepl_api_key": "",
+        "target_lang": "JA",
+        "capture_interval_sec": 7,
+        "chat_region": {"left": 0, "top": 0, "width": 800, "height": 300},
+        "display_monitor": 1,
+        "ocr": {"language_mode": "auto", "use_gpu": True, "confidence_threshold": 0.7},
+        "display": {"always_on_top": True, "max_history": 50, "fade_after_sec": 60},
+        "log_level": "INFO",
+    }
 
 
 def ensure_config_exists() -> Path:
     cfg = config_path()
     if not cfg.exists():
-        shutil.copyfile(example_path(), cfg)
+        with cfg.open("w", encoding="utf-8") as f:
+            yaml.safe_dump(_default_payload(), f, allow_unicode=True, sort_keys=False)
     return cfg
 
 
