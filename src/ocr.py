@@ -13,15 +13,25 @@ logger = logging.getLogger(__name__)
 class OCRResult:
     text: str
     confidence: float
-    detected_lang: str  # "ja" / "ko" / "ch" / "en" / "unknown"
+    detected_lang: str  # "ja" / "ko" / "zh" / "en" / "unknown"
 
 
 # PaddleOCR の言語コード
 PADDLE_LANGS = ("japan", "korean", "ch", "en")
 
+# PaddleOCR エンジン名 → 標準言語コード
+ENGINE_LANG = {"japan": "ja", "korean": "ko", "ch": "zh", "en": "en"}
 
-def _classify_lang(text: str) -> str:
-    """文字種から言語をざっくり判定する。"""
+
+def _classify_lang(text: str, engine_lang: str | None = None) -> str:
+    """文字種から言語を判定する。確信が持てない場合は engine_lang をフォールバックに使う。
+
+    - ハングルがあれば "ko" 確定
+    - ひらがな/カタカナがあれば "ja" 確定
+    - CJK 漢字のみの場合: engine_lang が "ja" ならそちらを優先 (日本語の漢字単独表現)
+                         そうでなければ "zh"
+    - ラテン文字主体なら "en"
+    """
     has_hiragana_katakana = any("぀" <= c <= "ヿ" for c in text)
     has_hangul = any("가" <= c <= "힣" for c in text)
     has_cjk = any("一" <= c <= "鿿" for c in text)
@@ -32,6 +42,9 @@ def _classify_lang(text: str) -> str:
     if has_hiragana_katakana:
         return "ja"
     if has_cjk:
+        # 漢字のみテキストはエンジン由来言語を尊重 (japan エンジンが拾った日本語の可能性)
+        if engine_lang == "ja":
+            return "ja"
         return "zh"
     if has_latin:
         return "en"
@@ -76,11 +89,12 @@ class MultiLangOCR:
         """画像から文字を抽出。重複行は信頼度が高い方を採用。"""
         candidates: dict[str, OCRResult] = {}
 
-        for engine in self._engines.values():
+        for engine_name, engine in self._engines.items():
+            engine_lang = ENGINE_LANG.get(engine_name)
             try:
                 raw = engine.ocr(image_bgr, cls=False)
             except Exception:
-                logger.exception("PaddleOCR.ocr failed")
+                logger.exception("PaddleOCR.ocr failed (engine=%s)", engine_name)
                 continue
             if not raw or not raw[0]:
                 continue
@@ -89,11 +103,10 @@ class MultiLangOCR:
                 text = text.strip()
                 if not text or conf < self._threshold:
                     continue
-                lang = _classify_lang(text)
-                key = text  # 同じ文字列を複数モデルが拾うので重複排除
+                lang = _classify_lang(text, engine_lang=engine_lang)
+                key = text
                 existing = candidates.get(key)
                 if existing is None or conf > existing.confidence:
                     candidates[key] = OCRResult(text=text, confidence=conf, detected_lang=lang)
 
-        # 信頼度降順
         return sorted(candidates.values(), key=lambda r: r.confidence, reverse=True)

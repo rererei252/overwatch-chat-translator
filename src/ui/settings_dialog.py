@@ -60,22 +60,30 @@ class SettingsDialog(QDialog):
         return f"({r.left}, {r.top})  {r.width} x {r.height}"
 
     def _on_select_region(self) -> None:
+        from PySide6.QtCore import QEventLoop
+
         from ..region_selector import RegionSelector
 
-        # ダイアログを一旦隠さないと選択UIに被るので隠す
-        self.hide()
+        # 設定ダイアログ自体が非モーダルで開かれているので、selector も
+        # トップレベル QWidget としてシンプルに表示するだけで全画面イベントを拾える
         selector = RegionSelector()
-        selector.show()
-        # モーダルにイベントループを回す
-        from PySide6.QtCore import QEventLoop
         loop = QEventLoop()
-        selector.destroyed.connect(loop.quit)
+        selector.finished.connect(loop.quit)
+        selector.show()
+        selector.raise_()
+        selector.activateWindow()
         loop.exec()
+
         result = selector.selected_region()
+        selector.close()
+        selector.deleteLater()
+
         if result is not None:
             self._cfg.chat_region = result
             self._region_label.setText(self._region_text())
-        self.show()
+
+        self.raise_()
+        self.activateWindow()
 
     def commit(self) -> AppConfig:
         self._cfg.deepl_api_key = self._api_edit.text().strip()

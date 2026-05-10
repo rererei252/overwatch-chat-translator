@@ -79,6 +79,12 @@ class TranslationWorker(QObject):
                         # メモリ無制限増加防止
                         if len(seen) > 500:
                             seen = set(list(seen)[-250:])
+                        # 検出言語が翻訳先と同じならスキップ (例: target=JA で日本語テキスト)
+                        deepl_src = {"ja": "JA", "ko": "KO", "zh": "ZH", "en": "EN"}.get(
+                            r.detected_lang, ""
+                        )
+                        if deepl_src and deepl_src == self._cfg.target_lang:
+                            continue
                         try:
                             t = translator.translate(r.text, source_lang=r.detected_lang)
                             self.translated.emit(t)
@@ -194,12 +200,21 @@ class MainWindow(QMainWindow):
         self._status_label.setText("停止")
 
     def _on_settings(self) -> None:
-        dlg = SettingsDialog(self._cfg, parent=self)
-        if dlg.exec() == dlg.DialogCode.Accepted:
-            self._cfg = dlg.commit()
-            save_config(self._cfg)
-            self._move_to_configured_monitor()
-            self._status_label.setText("設定を保存しました")
+        # exec() (モーダル) だと領域選択 widget が親のモーダルスコープに
+        # 入らず入力を拾えなくなるため、show() で非モーダルに開く
+        if getattr(self, "_settings_dlg", None) is not None and self._settings_dlg.isVisible():
+            self._settings_dlg.raise_()
+            self._settings_dlg.activateWindow()
+            return
+        self._settings_dlg = SettingsDialog(self._cfg, parent=self)
+        self._settings_dlg.accepted.connect(self._on_settings_accepted)
+        self._settings_dlg.show()
+
+    def _on_settings_accepted(self) -> None:
+        self._cfg = self._settings_dlg.commit()
+        save_config(self._cfg)
+        self._move_to_configured_monitor()
+        self._status_label.setText("設定を保存しました")
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if self._worker is not None:
