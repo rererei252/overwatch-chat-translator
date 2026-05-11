@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QStatusBar,
     QVBoxLayout,
@@ -42,28 +43,50 @@ class TranslationWorker(QObject):
 
     def run(self) -> None:
         self._running = True
+        ocr = None
+        translator = None
+        cam = None
         try:
-            from ..capture import ScreenCapture
-            from ..ocr import MultiLangOCR
-            from ..translator import DeepLTranslator
+            try:
+                self.status.emit("OCR モデル読み込み中... (初回30秒)")
+                logger.info("Initializing PaddleOCR (mode=%s, gpu=%s)",
+                            self._cfg.ocr.language_mode, self._cfg.ocr.use_gpu)
+                from ..ocr import MultiLangOCR
+                ocr = MultiLangOCR(
+                    language_mode=self._cfg.ocr.language_mode,
+                    use_gpu=self._cfg.ocr.use_gpu,
+                    confidence_threshold=self._cfg.ocr.confidence_threshold,
+                )
+            except Exception as e:
+                logger.exception("OCR init failed")
+                self.error.emit(f"OCR初期化失敗: {e}")
+                return
 
-            self.status.emit("OCR モデル読み込み中...")
-            ocr = MultiLangOCR(
-                language_mode=self._cfg.ocr.language_mode,
-                use_gpu=self._cfg.ocr.use_gpu,
-                confidence_threshold=self._cfg.ocr.confidence_threshold,
-            )
+            try:
+                self.status.emit("翻訳エンジン初期化中...")
+                logger.info("Initializing DeepL translator")
+                from ..translator import DeepLTranslator
+                translator = DeepLTranslator(
+                    api_key=self._cfg.deepl_api_key,
+                    target_lang=self._cfg.target_lang,
+                )
+            except Exception as e:
+                logger.exception("translator init failed")
+                self.error.emit(f"翻訳エンジン初期化失敗: {e}")
+                return
 
-            self.status.emit("翻訳エンジン初期化中...")
-            translator = DeepLTranslator(
-                api_key=self._cfg.deepl_api_key,
-                target_lang=self._cfg.target_lang,
-            )
-
-            self.status.emit("画面キャプチャ初期化中...")
-            cam = ScreenCapture(output_idx=0)
+            try:
+                self.status.emit("画面キャプチャ初期化中...")
+                logger.info("Initializing dxcam screen capture")
+                from ..capture import ScreenCapture
+                cam = ScreenCapture(output_idx=0)
+            except Exception as e:
+                logger.exception("capture init failed")
+                self.error.emit(f"画面キャプチャ初期化失敗: {e}")
+                return
 
             self.status.emit("動作中")
+            logger.info("Worker loop starting")
             seen: set[str] = set()
             import time
 
@@ -76,10 +99,8 @@ class TranslationWorker(QObject):
                         if r.text in seen:
                             continue
                         seen.add(r.text)
-                        # メモリ無制限増加防止
                         if len(seen) > 500:
                             seen = set(list(seen)[-250:])
-                        # 検出言語が翻訳先と同じならスキップ (例: target=JA で日本語テキスト)
                         deepl_src = {"ja": "JA", "ko": "KO", "zh": "ZH", "en": "EN"}.get(
                             r.detected_lang, ""
                         )
@@ -92,12 +113,16 @@ class TranslationWorker(QObject):
                             logger.exception("translate failed")
                             self.error.emit(f"翻訳失敗: {e}")
                 time.sleep(self._cfg.capture_interval_sec)
-
-            cam.release()
         except Exception as e:
-            logger.exception("worker failed")
-            self.error.emit(str(e))
+            logger.exception("worker unexpected failure")
+            self.error.emit(f"予期しないエラー: {e}")
         finally:
+            if cam is not None:
+                try:
+                    cam.release()
+                except Exception:
+                    pass
+            logger.info("Worker stopped")
             self.finished.emit()
 
 
@@ -178,7 +203,7 @@ class MainWindow(QMainWindow):
         self._thread.started.connect(self._worker.run)
         self._worker.translated.connect(self._append_translation)
         self._worker.status.connect(self._status_label.setText)
-        self._worker.error.connect(lambda m: self._status_label.setText(f"エラー: {m}"))
+        self._worker.error.connect(self._show_error)
         self._worker.finished.connect(self._thread.quit)
         self._worker.finished.connect(self._on_worker_finished)
         self._thread.start()
@@ -192,6 +217,15 @@ class MainWindow(QMainWindow):
             self._worker.stop()
         self._stop_btn.setEnabled(False)
         self._status_label.setText("停止中...")
+
+    def _show_error(self, message: str) -> None:
+        """エラーをステータスバーに表示しつつ、ポップアップでも通知 (見落とし防止)"""
+        self._status_label.setText(f"エラー: {message}")
+        QMessageBox.critical(
+            self,
+            "エラー",
+            f"{message}\n\n詳細ログ:\n%APPDATA%\\OverwatchChatTranslator\\app.log",
+        )
 
     def _on_worker_finished(self) -> None:
         self._start_btn.setEnabled(True)
